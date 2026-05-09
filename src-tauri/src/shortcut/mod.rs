@@ -549,6 +549,7 @@ pub fn change_overlay_position_setting(app: AppHandle, position: String) -> Resu
     };
     settings.overlay_position = parsed;
     settings::write_settings(&app, settings);
+    crate::overlay::set_overlay_enabled_cache(parsed);
 
     // Update overlay position without recreating window
     crate::utils::update_overlay_position(&app);

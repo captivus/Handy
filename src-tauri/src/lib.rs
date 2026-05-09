@@ -143,6 +143,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // after onboarding completes. This avoids triggering permission dialogs
     // on macOS before the user is ready.
 
+    // Prime the overlay-enabled cache before any audio path can call
+    // emit_levels (issue #1279).
+    overlay::set_overlay_enabled_cache(get_settings(app_handle).overlay_position);
+
     // Initialize the managers
     let recording_manager = Arc::new(
         AudioRecordingManager::new(app_handle).expect("Failed to initialize recording manager"),

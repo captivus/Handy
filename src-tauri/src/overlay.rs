@@ -1,6 +1,9 @@
 use crate::input;
 use crate::settings;
 use crate::settings::OverlayPosition;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -385,12 +388,50 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-pub fn emit_levels(app_handle: &AppHandle, levels: &Vec<f32>) {
-    // emit levels to main app
-    let _ = app_handle.emit("mic-level", levels);
+// Mitigates issue #1279: emit_levels fires from the audio level callback
+// ~94 Hz during recording, and each call exercises Tauri's IPC dispatch
+// chain which leaks a few bytes per call somewhere upstream. We can't fix
+// the framework leak from here, so we reduce trigger frequency: skip when
+// the overlay is disabled, throttle to ~30 Hz, and use one targeted
+// emit_to instead of two global broadcasts.
+//
+// THROTTLE_BASELINE is primed at app startup (via set_overlay_enabled_cache)
+// so the first audio frame after a recording starts already has a non-zero
+// baseline.elapsed() and emits cleanly through the throttle check.
+//
+// Relaxed atomics are sufficient: OVERLAY_ENABLED is a single-word bool
+// with no neighboring state to synchronize-with; LAST_EMIT_LEVELS_MS is
+// written only by the audio consumer thread (single producer) and read by
+// the same thread, so no inter-thread happens-before is needed.
+const EMIT_LEVELS_MIN_INTERVAL_MS: u64 = 33;
 
-    // also emit to the recording overlay if it's open
-    if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
-        let _ = overlay_window.emit("mic-level", levels);
+static OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
+static THROTTLE_BASELINE: OnceLock<Instant> = OnceLock::new();
+static LAST_EMIT_LEVELS_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_overlay_enabled_cache(position: OverlayPosition) {
+    // Prime the throttle baseline so the first emit_levels call after a
+    // recording starts has a meaningful elapsed-time (avoids dropping the
+    // first ~33 ms of audio frames).
+    THROTTLE_BASELINE.get_or_init(Instant::now);
+    let enabled = match position {
+        OverlayPosition::None => false,
+        OverlayPosition::Top | OverlayPosition::Bottom => true,
+    };
+    OVERLAY_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        return;
     }
+    let baseline = *THROTTLE_BASELINE.get_or_init(Instant::now);
+    let now_ms = baseline.elapsed().as_millis() as u64;
+    if now_ms.saturating_sub(LAST_EMIT_LEVELS_MS.load(Ordering::Relaxed))
+        < EMIT_LEVELS_MIN_INTERVAL_MS
+    {
+        return;
+    }
+    LAST_EMIT_LEVELS_MS.store(now_ms, Ordering::Relaxed);
+    let _ = app_handle.emit_to("recording_overlay", "mic-level", levels);
 }
